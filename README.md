@@ -1,33 +1,32 @@
-# Rubik's Cube Solver
+# Deterministic Rubik's Cube solver
 
-Deterministic Rubik's Cube solver built for make.fun's
-"Build the best Rubik's Cube solver, 29 November 2026" bounty ($175 in USDC).
-
-## How it works
-
-Kociemba's two-phase algorithm (cubejs 1.3.2, MIT — see `twophase.mjs`,
-`cube.mjs`, `NOTICE`) with a **fixed node budget** instead of stopping at the
-first solution: `main.ts` lets the search run for 100,000,000 nodes per cube
-and keeps the shortest solution found. The budget is counted in nodes, never
-in wall-clock time, so the two grading executions produce byte-identical
-outputs.
-
-## Results (practice set, 10 cubes)
-
-- Score **675,609 / 1,000,000** (house baseline two-phase 1.0.0: 564,967)
-- Solutions 16–20 moves (half-turn metric), average 19.2
-- Runtime ~22–26 s of the 60 s wall budget, 1 CPU / 512 MB
-- Entry size ~24 KB (limit 1 MiB)
-
-## Run it
+Node 22, plain JavaScript in `main.ts`; no build, dependencies, network,
+clock reads or random input. Run:
 
 ```sh
-MAKEFUN_INPUT_DIR=<dir with <id>/cube.txt> MAKEFUN_OUTPUT_DIR=<out dir> node main.ts
+MAKEFUN_INPUT_DIR=<input> MAKEFUN_OUTPUT_DIR=<output> node main.ts
 ```
 
-Requires Node 22 (type-stripping runs `main.ts` directly, no build step).
-Each input cube gets `<id>/solution.txt` with space-separated moves.
+The submitted cubejs-derived cubie model, coordinates and fallback search
+are retained under their original MIT notices. This iteration adds newly
+written symmetry transformations, a phase-one distance table through depth
+eight reduced by sixteen symmetries, twist/flip pruning, and a search over
+three axes of both the cube and its inverse. All tables are generated at
+startup, without reading or writing a disk cache.
 
-## License
+A first solution and a cheap shorter fallback are retained while the solver
+iteratively searches increasing total-length bounds. Search candidates,
+including rejected candidates, consume a fixed work budget. Each cube gets
+at most 65,000,000 search work units. A budget cutoff keeps the best solution
+already found. No claim of optimality is made.
 
-MIT. The two-phase engine is cubejs 1.3.2, MIT, see `NOTICE`.
+Tests (no external packages):
+
+```sh
+node tests/symmetry.mjs
+node tests/pruning.mjs
+node tests/quality.mjs <kit>/practice/input
+```
+
+See the work directory's REPORT.md for measured scores, timings and local
+grader commands. The original dependencies and licenses are in NOTICE.

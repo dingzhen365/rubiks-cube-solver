@@ -6,7 +6,7 @@ import { initTables, solve } from './twophase.mjs';
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Fixed per-instance node budgets keep work deterministic across executions.
-const NODE_BUDGET = 100_000_000;
+const NODE_BUDGET = 65_000_000;
 initTables();
 for (const id of readdirSync(inputDir).sort()) {
   const cube = Cube.fromFacelets(readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim());

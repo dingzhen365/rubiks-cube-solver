@@ -1,14 +1,11 @@
-// make.fun's two-phase solver for rubiks-cube-solver-01: Herbert Kociemba's algorithm as cubejs 1.3.2 implements it
-// (src/solve.coffee: its coordinates, move tables, pruning tables and move restrictions; MIT, "Copyright (c)
-// 2013-2017 Petri Lehtinen <petri@digip.org>", "Copyright (c) 2018 Ludovic Fernandez"), ported to an ES module on
-// typed arrays, with one change of driver: solve() keeps searching after its first solution for shorter ones, as
-// Kociemba's own Cube Explorer does, until a node budget is spent. Deterministic: it counts nodes, never the clock.
-//
-//   initTables()                                     builds the tables once (about a second)
-//   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
-//                                                    moves and `nodes` search nodes; with `first`, the first one
+// Coordinates, original pruning tables and fallback search retained from the
+// submitted make.fun / cubejs baseline (MIT; see NOTICE). The symmetry group,
+// symmetry-reduced depth-eight pruning, bounded search and search scheduler
+// were written in this session from the mathematical algorithm descriptions.
+// Tables are generated in memory. Work is deterministic and never timed.
 
 import { BASIC, Cube } from './cube.mjs';
+import { rotate, inverse, mapMove, inverseMove, axisSymmetries, inverseSymmetry } from './symmetry.mjs';
 
 // ---------------------------------------------------------------- coordinates (cubejs's Include)
 
@@ -290,6 +287,11 @@ export function initTables() {
     const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
+  T.slice = new Uint16Array(495 * 18);
+  for (let i=0;i<495;i++) for(let m=0;m<18;m++) T.slice[i*18+m]=T.FRtoBR[i*24*18+m]/24|0;
+  T.twistFlip = pruningTable(N_TWIST * N_FLIP, all, (i,m) =>
+    T.twist[(i/N_FLIP|0)*18+m]*N_FLIP+T.flip[(i%N_FLIP)*18+m]);
+  buildSymmetricPruning();
   T.ready = true;
 }
 
@@ -301,7 +303,7 @@ export function initTables() {
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
  * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+function originalSolve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -388,4 +390,156 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
 
   for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
   return { moves: best, nodes: Math.min(spent, nodes) };
+}
+
+// Session-written bounded two-phase search. Each candidate move consumes one unit
+// of work, including candidates rejected by a pruning-table bound.
+function boundedSearch(cube, limit, budget, minDepth=0, maxDepth=14, phase2Cap=12) {
+  const f0=COORD.flip.get(cube), t0=COORD.twist.get(cube), r0=COORD.FRtoBR.get(cube);
+  const c0=COORD.URFtoDLF.get(cube), a0=COORD.URtoUL.get(cube), b0=COORD.UBtoDF.get(cube), p0=cornerParity(cube);
+  const path=new Int8Array(32);
+  let spent=0, found=null;
+  function h1(f,t,s) {return phase1Distance(f,t,s);}
+  function h2(e,c,s,p) {return Math.max(T.sliceURtoDFParity[(e*24+s)*2+p],T.sliceURFtoDLFParity[(c*24+s)*2+p]);}
+  function p2(d,left,e,c,s,p,last) {
+    if(h2(e,c,s,p)>left) return false;
+    if(left===0) {found=Array.from(path.subarray(0,d));return true;}
+    const next=NEXT2[last];
+    for(let k=0;k<next.length;k++) {
+      if(spent++>=budget)return false;
+      const m=next[k];path[d]=m;
+      if(p2(d+1,left-1,T.URtoDF[e*18+m],T.URFtoDLF[c*18+m],T.FRtoBR[s*18+m],PARITY_MOVE[p][m],m/3|0)) return true;
+    }
+    return false;
+  }
+  function enter(d) {
+    let c=c0,s=r0,p=p0,a=a0,b=b0;
+    for(let i=0;i<d;i++) {const m=path[i];c=T.URFtoDLF[c*18+m];s=T.FRtoBR[s*18+m];p=PARITY_MOVE[p][m];a=T.URtoUL[a*18+m];b=T.UBtoDF[b*18+m];}
+    const e=T.merge[a*336+b], last=d===0?6:path[d-1]/3|0;
+    const max=Math.min(phase2Cap,limit-d);
+    for(let left=h2(e,c,s,p);left<=max && spent<budget;left++) if(p2(d,left,e,c,s,p,last))return true;
+    return false;
+  }
+  function p1(d,left,f,t,s,last) {
+    if(left<=7 && (T.sliceFlip[f*495+s]>left || T.sliceTwist[t*495+s]>left || T.twistFlip[t*2048+f]>left))return false;
+    const h=h1(f,t,s);
+    if(h>left)return false;
+    if(left===0)return h===0 && (d===0 || !IN_MOVES2[path[d-1]]) && enter(d);
+    const next=NEXT1[last];
+    for(let k=0;k<next.length;k++) {
+      if(spent++>=budget)return false;
+      const m=next[k];path[d]=m;
+      if(p1(d+1,left-1,T.flip[f*18+m],T.twist[t*18+m],T.slice[s*18+m],m/3|0))return true;
+    }
+    return false;
+  }
+  for(let d=Math.max(minDepth,h1(f0,t0,r0/24|0));d<=Math.min(limit,maxDepth) && spent<budget;d++) if(p1(0,d,f0,t0,r0/24|0,6))break;
+  return {moves:found,nodes:Math.min(spent,budget)};
+}
+
+export function solve(cube,{maxLength=22,nodes=65_000_000}={}) {
+  initTables();
+  // A cheap first solution is retained even if every improvement search exhausts.
+  const fallback=originalSolve(cube,{maxLength,nodes:Math.min(nodes,2_000_000),first:true});
+  let best=fallback.moves,spent=fallback.nodes;
+  const variants=[];
+  for(let inv=0;inv<2;inv++)for(let axis=0;axis<3;axis++)variants.push({cube:rotate(inv?inverse(cube):cube,axis),axis,inv});
+  // Secure an inexpensive short fallback before spending work on rare
+  // decompositions at 17 moves. Its answer survives any later budget cutoff.
+  for(const v of variants) {
+    if(best && best.length<=19)break;
+    const allowance=Math.min(nodes-spent,1_000_000);
+    if(allowance<=0)break;
+    const r=boundedSearch(v.cube,Math.min(maxLength,20,best?best.length-1:20),allowance,0,12);
+    spent+=r.nodes;
+    if(r.moves) {
+      let moves=r.moves.map(m=>mapMove(m,(3-v.axis)%3));
+      if(v.inv)moves=moves.reverse().map(inverseMove);
+      if(!best || moves.length<best.length)best=moves;
+    }
+  }
+  for(let length=17;length<=Math.min(maxLength,best?best.length-1:20) && spent<nodes;length++) {
+    for(const [minDepth,maxDepth,work] of [[0,12,6_000_000],[13,14,6_000_000]]) {
+      for(const v of variants) {
+        if(best && best.length<=length)break;
+        const allowance=Math.min(nodes-spent,work);
+        if(allowance<=0)break;
+        const r=boundedSearch(v.cube,length,allowance,minDepth,maxDepth);
+        spent+=r.nodes;
+        if(r.moves) {
+          let moves=r.moves.map(m=>mapMove(m,(3-v.axis)%3));
+          if(v.inv)moves=moves.reverse().map(inverseMove);
+          best=moves;
+        }
+      }
+    }
+  }
+  return {moves:best,nodes:spent};
+}
+
+// A complete phase-one projection through depth eight, quotiented by the
+// sixteen symmetries of the U/D axis. Unvisited entries have lower bound nine.
+// No table is shipped: the small coordinate system generates it on startup.
+function buildSymmetricPruning() {
+  const flipSym=[],twistSym=[],sliceSym=[],delta=[];
+  for(let sym=0;sym<16;sym++) {
+    const transform=axisSymmetries[sym].transform;
+    const fs=new Uint16Array(2048),ts=new Uint16Array(2187),ss=new Uint16Array(495),ds=new Uint16Array(495);
+    for(let f=0;f<2048;f++){const a=new Cube();COORD.flip.set(a,f);fs[f]=COORD.flip.get(transform(a));}
+    for(let t=0;t<2187;t++){const a=new Cube();COORD.twist.set(a,t);ts[t]=COORD.twist.get(transform(a));}
+    for(let s=0;s<495;s++) {
+      const a=new Cube();COORD.FRtoBR.set(a,s*24);
+      let e=0;for(let i=0;i<12;i++)if(a.ep[i]===-1)a.ep[i]=e++;
+      let parity=0;for(let i=0;i<12;i++)for(let j=0;j<i;j++)if(a.ep[j]>a.ep[i])parity^=1;
+      if(parity)[a.cp[0],a.cp[1]]=[a.cp[1],a.cp[0]];
+      const b=transform(a);ss[s]=COORD.FRtoBR.get(b)/24|0;ds[s]=COORD.flip.get(b);
+    }
+    flipSym.push(fs);twistSym.push(ts);sliceSym.push(ss);delta.push(ds);
+  }
+  const canonical=new Uint32Array(2048*495).fill(0xffffffff);
+  const representatives=[],stabilizers=[];
+  for(let raw=0;raw<canonical.length;raw++) {
+    if(canonical[raw]!==0xffffffff)continue;
+    const cls=representatives.length,f=raw/495|0,s=raw%495;
+    representatives.push(raw);let mask=0;
+    for(let sym=0;sym<16;sym++) {
+      const image=(flipSym[sym][f]^delta[sym][s])*495+sliceSym[sym][s];
+      if(image===raw)mask|=1<<sym;
+      if(canonical[image]===0xffffffff)canonical[image]=(cls<<4)|inverseSymmetry[sym];
+    }
+    stabilizers.push(mask);
+  }
+  const transitions=new Uint32Array(representatives.length*18);
+  for(let cls=0;cls<representatives.length;cls++) {
+    const raw=representatives[cls],f=raw/495|0,s=raw%495;
+    for(let m=0;m<18;m++)transitions[cls*18+m]=canonical[T.flip[f*18+m]*495+T.slice[s*18+m]];
+  }
+  const table=new Uint8Array(representatives.length*2187).fill(9);
+  const queue=new Uint32Array(2_000_000);
+  let tail=1,head=0;queue[0]=0;table[0]=0;
+  for(let depth=0;depth<8;depth++) {
+    const end=tail;
+    while(head<end) {
+      const index=queue[head++],cls=index/2187|0,t=index%2187;
+      for(let m=0;m<18;m++) {
+        const edge=transitions[cls*18+m],nc=edge>>>4,nt=twistSym[edge&15][T.twist[t*18+m]],ni=nc*2187+nt;
+        if(table[ni]!==9)continue;
+        const mask=stabilizers[nc];
+        for(let sym=0;sym<16;sym++)if(mask&(1<<sym)) {
+          const j=nc*2187+twistSym[sym][nt];
+          if(table[j]!==9)continue;
+          table[j]=depth+1;
+          if(depth<7) {if(tail===queue.length)throw Error('pruning queue capacity');queue[tail++]=j;}
+        }
+      }
+    }
+  }
+  T.canonical=canonical;T.twistSym=twistSym;T.phase1=table;
+}
+function phase1Distance(f,t,s) {
+  const edge=T.canonical[f*495+s];
+  return T.phase1[(edge>>>4)*2187+T.twistSym[edge&15][t]];
+}
+export function phase1Bound(cube) {
+  initTables();return phase1Distance(COORD.flip.get(cube),COORD.twist.get(cube),COORD.FRtoBR.get(cube)/24|0);
 }
